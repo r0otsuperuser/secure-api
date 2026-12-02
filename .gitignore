@@ -1,0 +1,25 @@
+# Ambiente virtual
+.venv/
+venv/
+
+# Segredos e configuração local
+.env
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Banco local
+*.db
+*.sqlite3
+
+# IDE e sistema
+.vscode/
+.idea/
+.DS_Store
