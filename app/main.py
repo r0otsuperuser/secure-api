@@ -4,10 +4,14 @@ from uuid import UUID, uuid4
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
-fake_db: dict[UUID, dict] = {}
+from app.core.limits import (
+    MAX_CIPHERTEXT_B64_CHARS,
+    MAX_CIPHERTEXT_BYTES,
+    NONCE_SIZE,
+    SECRETBOX_MAC_BYTES,
+)
 
-NONCE_SIZE = 24
-MAX_CIPHERTEXT_BYTES = 4096
+fake_db: dict[UUID, dict] = {}
 
 app = FastAPI(title="Secure API")
 
@@ -26,7 +30,7 @@ def decode_b64(value: str) -> bytes:
 
 class VaultItemIn(BaseModel):
     nonce: str = Field(max_length=64)
-    ciphertext: str = Field(max_length=6000)
+    ciphertext: str = Field(max_length=MAX_CIPHERTEXT_B64_CHARS)
 
     @field_validator("nonce")
     @classmethod
@@ -40,8 +44,9 @@ class VaultItemIn(BaseModel):
     @classmethod
     def check_ciphertext(cls, value: str) -> str:
         size = len(decode_b64(value))
-        if size == 0 or size > MAX_CIPHERTEXT_BYTES:
+        if size <= SECRETBOX_MAC_BYTES or size > MAX_CIPHERTEXT_BYTES:
             raise ValueError("ciphertext size out of range")
+
         return value
 
 
