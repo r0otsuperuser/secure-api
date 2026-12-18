@@ -10,7 +10,7 @@ from app.db import Base
 
 class VaultItem(Base):
     __tablename__ = "vault_items"
-    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, defautl=uuid.uuid4)
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
     nonce: Mapped[str] = mapped_column(String(64))
     ciphertext: Mapped[str] = mapped_column(String(MAX_CIPHERTEXT_B64_CHARS))
