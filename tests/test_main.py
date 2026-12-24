@@ -4,15 +4,12 @@ import os
 import pytest
 from fastapi.testclient import TestClient
 
-# Os limites vêm do módulo compartilhado (a mesma fonte usada pela API).
-# Se o limite mudar em app/core/limits.py, os testes acompanham sozinhos.
 from app.core.limits import (
     MAX_CIPHERTEXT_B64_CHARS,
     MAX_CIPHERTEXT_BYTES,
     NONCE_SIZE,
     SECRETBOX_MAC_BYTES,
 )
-from app.main import app, fake_db
 
 
 def b64_random(size: int) -> str:
@@ -26,23 +23,11 @@ def b64_fixed(size: int) -> str:
 
 
 @pytest.fixture
-def client():
-    # O fake_db é uma variável global: sem limpar, um teste enxergaria os
-    # itens criados pelo anterior. Limpamos antes e depois de cada teste.
-    fake_db.clear()
-    with TestClient(app) as test_client:
-        yield test_client
-    fake_db.clear()
-
-
-@pytest.fixture
 def valid_payload() -> dict:
-    # Corpo válido de referência. Os testes de erro partem dele e trocam só o
-    # campo que querem estragar, assim o motivo da falha fica claro.
     return {"nonce": b64_random(NONCE_SIZE), "ciphertext": b64_random(64)}
 
 
-# --- Funcionamento básico ---
+# --- Autenticação: a API deve falhar FECHADA ---
 
 
 def test_health(client: TestClient):
@@ -52,8 +37,29 @@ def test_health(client: TestClient):
     assert response.json() == {"status": "ok"}
 
 
-def test_create_and_get_item(client: TestClient, valid_payload: dict):
-    create_response = client.post("/vault/items", json=valid_payload)
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        pytest.param("GET", "/vault/items", id="list"),
+        pytest.param("POST", "/vault/items", id="create"),
+        pytest.param("GET", "/vault/items/00000000-0000-0000-0000-000000000000", id="get"),
+    ],
+)
+def test_vault_routes_require_authentication(
+    client: TestClient, valid_payload: dict, method: str, path: str
+):
+    body = valid_payload if method == "POST" else None
+
+    response = client.request(method, path, json=body)
+
+    assert response.status_code == 401
+
+
+# --- Funcionamento básico (autenticado como A) ---
+
+
+def test_create_and_get_item(client_a: TestClient, valid_payload: dict):
+    create_response = client_a.post("/vault/items", json=valid_payload)
 
     assert create_response.status_code == 201
     created = create_response.json()
@@ -61,23 +67,23 @@ def test_create_and_get_item(client: TestClient, valid_payload: dict):
     assert created["ciphertext"] == valid_payload["ciphertext"]
     assert created["version"] == 1
 
-    get_response = client.get(f"/vault/items/{created['id']}")
+    get_response = client_a.get(f"/vault/items/{created['id']}")
 
     assert get_response.status_code == 200
     assert get_response.json() == created
 
 
-def test_list_items(client: TestClient, valid_payload: dict):
-    created = client.post("/vault/items", json=valid_payload).json()
+def test_list_items(client_a: TestClient, valid_payload: dict):
+    created = client_a.post("/vault/items", json=valid_payload).json()
 
-    response = client.get("/vault/items")
+    response = client_a.get("/vault/items")
 
     assert response.status_code == 200
     assert response.json() == [created]
 
 
-def test_get_missing_item_returns_not_found(client: TestClient):
-    response = client.get("/vault/items/00000000-0000-0000-0000-000000000000")
+def test_get_missing_item_returns_not_found(client_a: TestClient):
+    response = client_a.get("/vault/items/00000000-0000-0000-0000-000000000000")
 
     assert response.status_code == 404
     assert response.json() == {"detail": "Not found"}
@@ -94,10 +100,10 @@ def test_get_missing_item_returns_not_found(client: TestClient):
         pytest.param("not-valid-base64%%%", id="invalid-base64"),
     ],
 )
-def test_rejects_invalid_nonce(client: TestClient, valid_payload: dict, bad_nonce: str):
+def test_rejects_invalid_nonce(client_a: TestClient, valid_payload: dict, bad_nonce: str):
     payload = {**valid_payload, "nonce": bad_nonce}
 
-    response = client.post("/vault/items", json=payload)
+    response = client_a.post("/vault/items", json=payload)
 
     assert response.status_code == 422
 
@@ -107,88 +113,121 @@ def test_rejects_invalid_nonce(client: TestClient, valid_payload: dict, bad_nonc
     [
         pytest.param("", id="empty"),
         pytest.param("not-valid-base64%%%", id="invalid-base64"),
-        # Um registro só com o MAC (16 bytes) não carrega nenhum texto cifrado.
-        # O cliente em C o descartaria (ciphertext_len <= MACBYTES), então a API
-        # também o recusa.
         pytest.param(b64_fixed(SECRETBOX_MAC_BYTES), id="mac-only"),
     ],
 )
 def test_rejects_empty_or_invalid_ciphertext(
-    client: TestClient, valid_payload: dict, bad_ciphertext: str
+    client_a: TestClient, valid_payload: dict, bad_ciphertext: str
 ):
     payload = {**valid_payload, "ciphertext": bad_ciphertext}
 
-    response = client.post("/vault/items", json=payload)
+    response = client_a.post("/vault/items", json=payload)
 
     assert response.status_code == 422
 
 
-def test_rejects_ciphertext_larger_than_limit(client: TestClient, valid_payload: dict):
-    # Um byte acima do máximo. Em base64 isso ainda cabe no limite de caracteres
-    # (8216), então quem barra é o validator, que confere o tamanho em BYTES.
+def test_rejects_ciphertext_larger_than_limit(client_a: TestClient, valid_payload: dict):
     payload = {**valid_payload, "ciphertext": b64_random(MAX_CIPHERTEXT_BYTES + 1)}
 
-    response = client.post("/vault/items", json=payload)
+    response = client_a.post("/vault/items", json=payload)
 
     assert response.status_code == 422
 
 
-def test_rejects_oversized_string_before_decoding(client: TestClient, valid_payload: dict):
-    # Os "+ 4" mantêm o comprimento múltiplo de 4, ou seja, é base64 VÁLIDO.
-    # Assim o único motivo da rejeição é o max_length da string, que age ANTES
-    # de qualquer decodificação (o servidor não gasta CPU com payload abusivo).
+def test_rejects_oversized_string_before_decoding(client_a: TestClient, valid_payload: dict):
     payload = {**valid_payload, "ciphertext": "A" * (MAX_CIPHERTEXT_B64_CHARS + 4)}
 
-    response = client.post("/vault/items", json=payload)
+    response = client_a.post("/vault/items", json=payload)
 
     assert response.status_code == 422
 
 
-def test_rejects_missing_fields(client: TestClient):
-    response = client.post("/vault/items", json={})
+def test_rejects_missing_fields(client_a: TestClient):
+    response = client_a.post("/vault/items", json={})
 
     assert response.status_code == 422
 
 
-# --- Alinhamento com o cliente em C ---
-
-
-def test_accepts_largest_record_the_cli_can_produce(client: TestClient, valid_payload: dict):
-    # Prova de compatibilidade: o maior registro que o password manager em C
-    # consegue gerar (buffer de 3 * 2048 bytes + 16 do MAC) precisa ser aceito.
-    # Se este teste quebrar, a API passou a rejeitar dados legítimos do cliente.
+def test_accepts_largest_record_the_cli_can_produce(client_a: TestClient, valid_payload: dict):
     payload = {**valid_payload, "ciphertext": b64_random(MAX_CIPHERTEXT_BYTES)}
 
-    response = client.post("/vault/items", json=payload)
+    response = client_a.post("/vault/items", json=payload)
 
     assert response.status_code == 201
 
 
-# --- Segurança: mass assignment e identificadores ---
+# --- Mass assignment: o cliente não manda no que é do servidor ---
 
 
-def test_client_cannot_set_version(client: TestClient, valid_payload: dict):
-    # Mass assignment: o cliente tenta impor um campo que pertence ao servidor.
+def test_client_cannot_set_version(client_a: TestClient, valid_payload: dict):
     payload = {**valid_payload, "version": 999}
 
-    response = client.post("/vault/items", json=payload)
+    response = client_a.post("/vault/items", json=payload)
 
     assert response.status_code == 201
     assert response.json()["version"] == 1
 
 
-def test_client_cannot_set_id(client: TestClient, valid_payload: dict):
+def test_client_cannot_set_id(client_a: TestClient, valid_payload: dict):
     forced_id = "11111111-1111-1111-1111-111111111111"
     payload = {**valid_payload, "id": forced_id}
 
-    response = client.post("/vault/items", json=payload)
+    response = client_a.post("/vault/items", json=payload)
 
     assert response.status_code == 201
     assert response.json()["id"] != forced_id
 
 
 @pytest.mark.parametrize("bad_id", ["1", "abc", "not-a-uuid"])
-def test_non_uuid_item_id_is_rejected(client: TestClient, bad_id: str):
-    response = client.get(f"/vault/items/{bad_id}")
+def test_non_uuid_item_id_is_rejected(client_a: TestClient, bad_id: str):
+    response = client_a.get(f"/vault/items/{bad_id}")
 
     assert response.status_code == 422
+
+
+# --- Isolamento entre usuários (a defesa contra IDOR) ---
+
+
+def test_user_cannot_read_other_users_item(
+    client: TestClient, login_as, user_a, user_b, valid_payload: dict
+):
+    login_as(user_a)
+    created = client.post("/vault/items", json=valid_payload).json()
+
+    login_as(user_b)
+    response = client.get(f"/vault/items/{created['id']}")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Not found"}
+
+    login_as(user_a)
+    assert client.get(f"/vault/items/{created['id']}").status_code == 200
+
+
+def test_user_cannot_see_other_users_items_in_list(
+    client: TestClient, login_as, user_a, user_b, valid_payload: dict
+):
+    login_as(user_a)
+    client.post("/vault/items", json=valid_payload)
+
+    login_as(user_b)
+    response = client.get("/vault/items")
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+def test_client_cannot_set_owner_id(
+    client: TestClient, login_as, user_a, user_b, valid_payload: dict
+):
+    login_as(user_a)
+    payload = {**valid_payload, "owner_id": str(user_b)}
+    response = client.post("/vault/items", json=payload)
+    assert response.status_code == 201
+    item_id = response.json()["id"]
+
+    login_as(user_b)
+    assert client.get("/vault/items").json() == []
+
+    login_as(user_a)
+    assert client.get(f"/vault/items/{item_id}").status_code == 200

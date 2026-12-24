@@ -1,8 +1,9 @@
 import base64
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import select
 
 from app.core.limits import (
     MAX_CIPHERTEXT_B64_CHARS,
@@ -10,8 +11,8 @@ from app.core.limits import (
     NONCE_SIZE,
     SECRETBOX_MAC_BYTES,
 )
-
-fake_db: dict[UUID, dict] = {}
+from app.deps import CurrentUser, DbSession
+from app.models import VaultItem
 
 app = FastAPI(title="Secure API")
 
@@ -51,6 +52,8 @@ class VaultItemIn(BaseModel):
 
 
 class VaultItemOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: UUID
     nonce: str
     ciphertext: str
@@ -58,30 +61,31 @@ class VaultItemOut(BaseModel):
 
 
 @app.post("/vault/items", status_code=201, response_model=VaultItemOut)
-def create_item(item: VaultItemIn):
-    new_item = {
-        "id": uuid4(),
-        "version": 1,
-        **item.model_dump(),
-    }
+def create_item(item: VaultItemIn, db: DbSession, current_user: CurrentUser):
+    new_item = VaultItem(owner_id=current_user.id, nonce=item.nonce, ciphertext=item.ciphertext)
+    db.add(new_item)
+    db.commit()
+    db.refresh(new_item)
 
-    fake_db[new_item["id"]] = new_item
     return new_item
 
 
 @app.get("/vault/items", response_model=list[VaultItemOut])
-def list_items():
-    return list(fake_db.values())
+def list_items(db: DbSession, current_user: CurrentUser):
+    stmt = (
+        select(VaultItem)
+        .where(VaultItem.owner_id == current_user.id)
+        .order_by(VaultItem.updated_at)
+    )
+    return db.scalars(stmt).all()
 
 
 @app.get("/vault/items/{item_id}", response_model=VaultItemOut)
-def get_item(item_id: UUID):
-    item = fake_db.get(item_id)
+def get_item(item_id: UUID, db: DbSession, current_user: CurrentUser):
+    stmt = select(VaultItem).where(VaultItem.id == item_id, VaultItem.owner_id == current_user.id)
+    item = db.scalars(stmt).first()
 
     if item is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Not found",
-        )
+        raise HTTPException(status_code=404, detail="Not found")
 
     return item

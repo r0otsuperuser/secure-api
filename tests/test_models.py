@@ -3,19 +3,7 @@ import uuid
 import pytest
 from sqlalchemy.exc import IntegrityError
 
-from app.db import Base, SessionLocal, engine
 from app.models import User, VaultItem
-
-
-@pytest.fixture
-def db_session():
-    Base.metadata.create_all(engine)
-    session = SessionLocal()
-    try:
-        yield session
-    finally:
-        session.close()
-        Base.metadata.drop_all(engine)
 
 
 def make_user(email: str = "a@example.com") -> User:
