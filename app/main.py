@@ -1,10 +1,10 @@
-import base64
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 
+from app.core.encoding import decode_b64
 from app.core.limits import (
     MAX_CIPHERTEXT_B64_CHARS,
     MAX_CIPHERTEXT_BYTES,
@@ -13,20 +13,15 @@ from app.core.limits import (
 )
 from app.deps import CurrentUser, DbSession
 from app.models import VaultItem
+from app.routers import auth
 
 app = FastAPI(title="Secure API")
+app.include_router(auth.router)
 
 
 @app.get("/health")
 def health():
     return {"status": "ok"}
-
-
-def decode_b64(value: str) -> bytes:
-    try:
-        return base64.b64decode(value, validate=True)
-    except ValueError as exc:
-        raise ValueError("invalid base64") from exc
 
 
 class VaultItemIn(BaseModel):
